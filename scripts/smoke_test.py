@@ -324,14 +324,48 @@ def launch_browser(playwright, headless: bool):
     return playwright.chromium.launch(headless=headless, args=args)
 
 
+def doc_inspect(page) -> dict:
+    """Call window.pdfcraft.docInspect(), nudging canvas mousemove so idle eframe paints a frame.
+
+    PdfCraft v0.23.1 switched ?control to a raw mpsc channel without calling ctx.request_repaint(),
+    so an idle headless canvas will not drain control requests until an input event arrives.
+    """
+    state = page.evaluate(
+        """async () => {
+            const pending = window.pdfcraft.docInspect();
+            const canvas = document.getElementById('pdfcraft');
+            let step = 0;
+            const wake = () => {
+                step += 1;
+                if (canvas) {
+                    canvas.dispatchEvent(
+                        new MouseEvent('mousemove', {
+                            bubbles: true,
+                            clientX: 50 + (step % 20),
+                            clientY: 50,
+                        })
+                    );
+                }
+            };
+            wake();
+            const timer = setInterval(wake, 100);
+            try {
+                return await pending;
+            } finally {
+                clearInterval(timer);
+            }
+        }"""
+    )
+    assert isinstance(state, dict), f"Unexpected docInspect() result: {state!r}"
+    return state
+
+
 def wait_for_pdfcraft_api(page, timeout_ms: int = 60_000) -> dict:
     page.wait_for_function(
         "() => window.pdfcraft && typeof window.pdfcraft.docInspect === 'function'",
         timeout=timeout_ms,
     )
-    state = page.evaluate("async () => await window.pdfcraft.docInspect()")
-    assert isinstance(state, dict), f"Unexpected docInspect() result: {state!r}"
-    return state
+    return doc_inspect(page)
 
 
 def run_browser_checks(dist_dir: Path, base_url: str, build_info: dict, timeout_ms: int) -> None:
@@ -370,7 +404,7 @@ def run_browser_checks(dist_dir: Path, base_url: str, build_info: dict, timeout_
         opened = "__smoke_test.pdf" in json.dumps(state)
         while not opened and time.monotonic() < deadline:
             time.sleep(0.5)
-            state = page.evaluate("async () => await window.pdfcraft.docInspect()")
+            state = doc_inspect(page)
             opened = "__smoke_test.pdf" in json.dumps(state)
         assert opened, f"Expected __smoke_test.pdf in docInspect() state, got: {json.dumps(state)[:500]}"
         page.wait_for_function("() => !document.getElementById('pdfcraft-splash')", timeout=10_000)
